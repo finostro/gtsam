@@ -112,7 +112,7 @@ namespace gtsam {
       parent += keyFormatter(key);
     }
 
-    if (clique->parent()) {
+    if (num != parentnum) {
       parent += " : ";
       s << parentnum << "->" << num << "\n";
     }
@@ -197,6 +197,7 @@ namespace gtsam {
      */
     nodes_.clear();
     for (auto&& root: roots_) {
+      if (!root) continue;
       std::queue<sharedClique> bfs_queue;
       
       // first, steal the root and move it to the queue. This invalidates root
@@ -205,14 +206,17 @@ namespace gtsam {
       // do a BFS on the tree, for each node, add its children to the queue, and then delete it from the queue
       // So if the reference count of the node is 1, it will be deleted, and because its children are in the queue,
       // the deletion of the node will not trigger a recursive deletion of the children.
+      // When a node is shared (use_count > 1), another tree still owns the subtree, so do not descend into it.
       while (!bfs_queue.empty()) {
         // move the ownership of the front node from the queue to the current variable, invalidating the sharedClique at the front of the queue
         auto current = std::move(bfs_queue.front());
         bfs_queue.pop();
 
-        // add the children of the current node to the queue, so that the queue will also own the children nodes.
-        for (auto child: current->children) {
-          bfs_queue.push(std::move(child));
+        if (current.use_count() == 1) {
+          // add the children of the current node to the queue, so that the queue will also own the children nodes.
+          for (auto child: current->children) {
+            if (child) bfs_queue.push(std::move(child));
+          }
         } // leaving the scope of current will decrease the reference count of the current node by 1, and if the reference count is 0,
           // the node will be deleted. Because the children are in the queue, the deletion of the node will not trigger a recursive
           // deletion of the children.
@@ -768,6 +772,62 @@ namespace gtsam {
   }
 
   /* ************************************************************************* */
+  template <class CLIQUE>
+  bool BayesTree<CLIQUE>::removeTopPersistentSubtree(
+      const sharedClique& clique,
+      const std::unordered_set<const Clique*>& marked,
+      BayesNetType* bn, Cliques* orphans) {
+    bool onPath = (marked.find(clique.get()) != marked.end());
+    FastVector<sharedClique> childOrphans;
+    childOrphans.reserve(clique->children.size());
+    for (const sharedClique& child : clique->children) {
+      if (removeTopPersistentSubtree(child, marked, bn, orphans)) {
+        onPath = true;
+      } else {
+        childOrphans.push_back(child);
+      }
+    }
+    if (onPath) {
+      for (const sharedClique& orphan : childOrphans) {
+        orphans->push_back(orphan);
+      }
+      for (Key j : clique->conditional()->frontals()) {
+        nodes_.unsafe_erase(j);
+      }
+      bn->push_back(clique->conditional_);
+    }
+    return onPath;
+  }
+
+  /* ************************************************************************* */
+  template <class CLIQUE>
+  void BayesTree<CLIQUE>::removeTopPersistent(const KeyVector& keys,
+                                              BayesNetType* bn,
+                                              Cliques* orphans) {
+    gttic(removetop);
+    if (keys.empty() || roots_.empty()) return;
+
+    std::unordered_set<const Clique*> marked;
+    marked.reserve(keys.size());
+    for (const Key& j : keys) {
+      typename Nodes::const_iterator node = nodes_.find(j);
+      if (node != nodes_.end() && node->second) {
+        marked.insert(node->second.get());
+      }
+    }
+    if (marked.empty()) return;
+
+    Roots survivingRoots;
+    survivingRoots.reserve(roots_.size());
+    for (const sharedClique& root : roots_) {
+      if (!removeTopPersistentSubtree(root, marked, bn, orphans)) {
+        survivingRoots.push_back(root);
+      }
+    }
+    roots_.swap(survivingRoots);
+  }
+
+  /* ************************************************************************* */
   template<class CLIQUE>
   typename BayesTree<CLIQUE>::Cliques BayesTree<CLIQUE>::removeSubtree(
     const sharedClique& subtree)
@@ -831,6 +891,48 @@ namespace gtsam {
         // traverse path from clique to root
         this->collectAffectedPathKeys(traversedKeys, node->second);
       }
+    }
+    return traversedKeys;
+  }
+
+  /* *********************************************************************** */
+  template <class CLIQUE>
+  bool BayesTree<CLIQUE>::collectAffectedKeysPersistentSubtree(
+      const sharedClique& clique,
+      const std::unordered_set<const Clique*>& marked,
+      gtsam::KeySet* traversedKeys) const {
+    bool onPath = (marked.find(clique.get()) != marked.end());
+    for (const sharedClique& child : clique->children) {
+      if (collectAffectedKeysPersistentSubtree(child, marked, traversedKeys)) {
+        onPath = true;
+      }
+    }
+    if (onPath) {
+      traversedKeys->insert(clique->conditional()->frontals().begin(),
+                            clique->conditional()->frontals().end());
+    }
+    return onPath;
+  }
+
+  /* *********************************************************************** */
+  template <class CLIQUE>
+  gtsam::KeySet BayesTree<CLIQUE>::collectAffectedKeysPersistent(
+      const gtsam::KeyVector& keys) const {
+    gtsam::KeySet traversedKeys;
+    if (keys.empty() || roots_.empty()) return traversedKeys;
+
+    std::unordered_set<const Clique*> marked;
+    marked.reserve(keys.size());
+    for (const gtsam::Key& j : keys) {
+      typename Nodes::const_iterator node = nodes_.find(j);
+      if (node != nodes_.end() && node->second) {
+        marked.insert(node->second.get());
+      }
+    }
+    if (marked.empty()) return traversedKeys;
+
+    for (const sharedClique& root : roots_) {
+      collectAffectedKeysPersistentSubtree(root, marked, &traversedKeys);
     }
     return traversedKeys;
   }

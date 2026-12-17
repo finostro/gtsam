@@ -69,11 +69,48 @@ ISAM2::ISAM2() : update_count_(0), nnzAfterLastReorder_(0) {
 }
 
 /* ************************************************************************* */
+ISAM2::ISAM2(const ISAM2& other, SharedTag)
+    : Base(),
+      theta_(other.theta_),
+      variableIndex_(other.variableIndex_),
+      delta_(other.delta_),
+      deltaNewton_(other.deltaNewton_),
+      RgProd_(other.RgProd_),
+      deltaReplacedMask_(other.deltaReplacedMask_),
+      nonlinearFactors_(other.nonlinearFactors_),
+      linearFactors_(other.linearFactors_),
+      params_(other.params_),
+      doglegDelta_(other.doglegDelta_),
+      fixedVariables_(other.fixedVariables_),
+      update_count_(other.update_count_),
+      nnzAfterLastReorder_(other.nnzAfterLastReorder_) {
+  Base::copyStructureShared(other);
+}
+
+/* ************************************************************************* */
+std::shared_ptr<ISAM2> ISAM2::fork() const {
+  if (params_.persistentBayesTree) {
+    return std::shared_ptr<ISAM2>(new ISAM2(*this, SharedTag{}));
+  }
+  return std::make_shared<ISAM2>(*this);
+}
+
+/* ************************************************************************* */
+double ISAM2::logDeterminant() const {
+  double logDetR = 0.0;
+  for (const auto& root : roots_) {
+    if (root) logDetR += root->subtreeLogDetR();
+  }
+  return 2.0 * logDetR;
+}
+
+/* ************************************************************************* */
 bool ISAM2::equals(const ISAM2& other, double tol) const {
-  return Base::equals(other, tol) && theta_.equals(other.theta_, tol) &&
-         variableIndex_.equals(other.variableIndex_, tol) &&
-         nonlinearFactors_.equals(other.nonlinearFactors_, tol) &&
-         fixedVariables_ == other.fixedVariables_;
+  return Base::equals(other, tol) &&
+         theta_.read().equals(other.theta_.read(), tol) &&
+         variableIndex_.read().equals(other.variableIndex_.read(), tol) &&
+         nonlinearFactors_.read().equals(other.nonlinearFactors_.read(), tol) &&
+         fixedVariables_.read() == other.fixedVariables_.read();
 }
 
 /* ************************************************************************* */
@@ -88,8 +125,10 @@ GaussianFactorGraph ISAM2::relinearizeAffectedFactors(
     const ISAM2UpdateParams& updateParams, const FastList<Key>& affectedKeys,
     const KeySet& relinKeys, GaussianFactorGraph* crossingFactors) {
   gttic(relinearizeAffectedFactors);
+  const auto& nonlinearFactors = nonlinearFactors_.read();
+  const auto& theta = theta_.read();
   FactorIndexSet candidates =
-      UpdateImpl::GetAffectedFactors(affectedKeys, variableIndex_);
+      UpdateImpl::GetAffectedFactors(affectedKeys, variableIndex_.read());
 
   gttic(affectedKeysSet);
   // for fast lookup below
@@ -102,7 +141,7 @@ GaussianFactorGraph ISAM2::relinearizeAffectedFactors(
   for (const FactorIndex idx : candidates) {
     bool inside = true;
     bool useCachedLinear = params_.cacheLinearizedFactors;
-    for (Key key : nonlinearFactors_[idx]->keys()) {
+    for (Key key : nonlinearFactors[idx]->keys()) {
       if (affectedKeysSet.find(key) == affectedKeysSet.end()) {
         inside = false;
         break;
@@ -112,26 +151,26 @@ GaussianFactorGraph ISAM2::relinearizeAffectedFactors(
     }
     if (inside) {
       GaussianFactor::shared_ptr linearFactor;
-      if (useCachedLinear && linearFactors_[idx]) {
+      if (useCachedLinear && linearFactors_.read()[idx]) {
 #ifdef GTSAM_EXTRA_CONSISTENCY_CHECKS
-        assert(linearFactors_[idx]->keys() == nonlinearFactors_[idx]->keys());
+        assert(linearFactors_.read()[idx]->keys() == nonlinearFactors[idx]->keys());
 #endif
-        linearFactor = linearFactors_[idx];
+        linearFactor = linearFactors_.read()[idx];
       } else {
-        linearFactor = nonlinearFactors_[idx]->linearize(theta_);
+        linearFactor = nonlinearFactors[idx]->linearize(theta);
         if (params_.cacheLinearizedFactors) {
 #ifdef GTSAM_EXTRA_CONSISTENCY_CHECKS
           assert(!linearFactor ||
-                 linearFactor->keys() == nonlinearFactors_[idx]->keys());
+                 linearFactor->keys() == nonlinearFactors[idx]->keys());
 #endif
-          linearFactors_[idx] = linearFactor;
+          linearFactors_.write()[idx] = linearFactor;
         }
       }
       if (linearFactor) linearized.push_back(linearFactor);
     } else if (crossingFactors && params_.cacheLinearizedFactors &&
-               linearFactors_[idx]) {
+               linearFactors_.read()[idx]) {
       // The candidate set contains each incident factor index only once.
-      crossingFactors->push_back(linearFactors_[idx]);
+      crossingFactors->push_back(linearFactors_.read()[idx]);
     }
   }
   gttoc(check_candidates_and_linearize);
@@ -152,9 +191,13 @@ void ISAM2::recalculate(const ISAM2UpdateParams& updateParams,
     // removed cliques.
     GaussianBayesNet affectedBayesNet;
     Cliques orphans;
-    this->removeTop(
-        KeyVector(result->markedKeys.begin(), result->markedKeys.end()),
-        &affectedBayesNet, &orphans);
+    const KeyVector markedKeyVec(result->markedKeys.begin(),
+                                 result->markedKeys.end());
+    if (params_.persistentBayesTree) {
+      this->removeTopPersistent(markedKeyVec, &affectedBayesNet, &orphans);
+    } else {
+      this->removeTop(markedKeyVec, &affectedBayesNet, &orphans);
+    }
 
     // FactorGraph<GaussianFactor> factors(affectedBayesNet);
     // bug was here: we cannot reuse the original factors, because then the
@@ -180,7 +223,7 @@ void ISAM2::recalculate(const ISAM2UpdateParams& updateParams,
 
     KeySet affectedKeysSet;
     static const double kBatchThreshold = 0.65;
-    if (affectedKeys.size() >= theta_.size() * kBatchThreshold) {
+    if (affectedKeys.size() >= theta_.read().size() * kBatchThreshold) {
       // Do a batch step - reorder and relinearize all variables
       recalculateBatch(updateParams, &affectedKeysSet, result);
       result->batchReorderTriggered = true;
@@ -197,7 +240,8 @@ void ISAM2::recalculate(const ISAM2UpdateParams& updateParams,
     }
 
     // Update replaced keys mask (accumulates until back-substitution happens)
-    deltaReplacedMask_.insert(affectedKeysSet.begin(), affectedKeysSet.end());
+    deltaReplacedMask_.write().insert(affectedKeysSet.begin(),
+                                      affectedKeysSet.end());
   }
 }
 
@@ -209,19 +253,20 @@ void ISAM2::recalculateBatch(const ISAM2UpdateParams& updateParams,
   gttic(add_keys);
 
   // copy the keys from the variableIndex_ to the affectedKeysSet
-  for (const auto& [key, _] : variableIndex_) {
+  const auto& variableIndex = variableIndex_.read();
+  for (const auto& [key, _] : variableIndex) {
     affectedKeysSet->insert(key);
   }
   // Reuse the index unless removal requires a filtered copy. Batch reorders
   // without factor removal need no duplicate of the entire variable index.
   std::optional<VariableIndex> filteredVariableIndex;
   if (!result->unusedKeys.empty()) {
-    filteredVariableIndex.emplace(variableIndex_);
+    filteredVariableIndex.emplace(variableIndex);
     filteredVariableIndex->removeUnusedVariables(result->unusedKeys.begin(),
                                                   result->unusedKeys.end());
   }
   const VariableIndex& affectedFactorsVarIndex =
-      filteredVariableIndex ? *filteredVariableIndex : variableIndex_;
+      filteredVariableIndex ? *filteredVariableIndex : variableIndex;
 
   for (const Key key : result->unusedKeys) {
     affectedKeysSet->erase(key);
@@ -249,7 +294,7 @@ void ISAM2::recalculateBatch(const ISAM2UpdateParams& updateParams,
     order =
         Ordering::ColamdConstrained(affectedFactorsVarIndex, constraintGroups);
   } else {
-    if (theta_.size() > result->observedKeys.size()) {
+    if (theta_.read().size() > result->observedKeys.size()) {
       // Only if some variables are unconstrained
       FastMap<Key, int> constraintGroups;
       for (Key var : result->observedKeys) constraintGroups[var] = 1;
@@ -262,8 +307,8 @@ void ISAM2::recalculateBatch(const ISAM2UpdateParams& updateParams,
   gttoc(ordering);
 
   gttic(linearize);
-  auto linearized = nonlinearFactors_.linearize(theta_);
-  if (params_.cacheLinearizedFactors) linearFactors_ = *linearized;
+  auto linearized = nonlinearFactors_.read().linearize(theta_.read());
+  if (params_.cacheLinearizedFactors) linearFactors_.write() = *linearized;
   gttoc(linearize);
 
   gttic(eliminate);
@@ -288,11 +333,11 @@ void ISAM2::recalculateBatch(const ISAM2UpdateParams& updateParams,
   gttoc(insert);
 
   result->variablesReeliminated = affectedKeysSet->size();
-  result->factorsRecalculated = nonlinearFactors_.size();
+  result->factorsRecalculated = nonlinearFactors_.read().size();
 
   // Reeliminated keys for detailed results
   if (result->detail && params_.enableDetailedResults) {
-    for (Key key : theta_.keys()) {
+    for (Key key : theta_.read().keys()) {
       result->detail->variableStatus[key].isReeliminated = true;
     }
   }
@@ -363,7 +408,8 @@ void ISAM2::recalculateIncremental(const ISAM2UpdateParams& updateParams,
   gttic(orphans);
   // Add the orphaned subtrees
   for (const auto& orphan : *orphans)
-    factors.emplace_shared<BayesTreeOrphanWrapper<ISAM2::Clique> >(orphan);
+    factors.emplace_shared<BayesTreeOrphanWrapper<ISAM2::Clique> >(
+        orphan, params_.persistentBayesTree);
   gttoc(orphans);
 
   // 3. Re-order and eliminate the factor graph into a Bayes net (Algorithm
@@ -440,12 +486,13 @@ void ISAM2::addVariables(const Values& newTheta,
   gttic(addNewVariables);
   if (newTheta.empty()) return;
 
-  theta_.insert(newTheta);
+  theta_.write().insert(newTheta);
   if (ISDEBUG("ISAM2 AddVariables")) newTheta.print("The new variables are: ");
   // Add zeros into the VectorValues
-  delta_.insert(newTheta.zeroVectors());
-  deltaNewton_.insert(newTheta.zeroVectors());
-  RgProd_.insert(newTheta.zeroVectors());
+  const VectorValues zeros = newTheta.zeroVectors();
+  delta_.write().insert(zeros);
+  deltaNewton_.write().insert(zeros);
+  RgProd_.write().insert(zeros);
 
   // New keys for detailed results
   if (detail && params_.enableDetailedResults) {
@@ -462,21 +509,32 @@ void ISAM2::removeVariables(const KeySet& unusedKeys) {
   // Values added before any factor references them have no VariableIndex
   // entry, but still need the remaining ISAM2 state removed.
   KeySet indexedUnusedKeys;
-  for (Key key : unusedKeys) {
-    if (variableIndex_.find(key) != variableIndex_.end()) {
-      indexedUnusedKeys.insert(key);
+  {
+    const auto& varIdx = variableIndex_.read();
+    for (Key key : unusedKeys) {
+      if (varIdx.find(key) != varIdx.end()) {
+        indexedUnusedKeys.insert(key);
+      }
     }
   }
-  variableIndex_.removeUnusedVariables(indexedUnusedKeys.begin(),
-                                       indexedUnusedKeys.end());
+  if (!indexedUnusedKeys.empty()) {
+    variableIndex_.write().removeUnusedVariables(indexedUnusedKeys.begin(),
+                                                 indexedUnusedKeys.end());
+  }
+  auto& delta = delta_.write();
+  auto& deltaNewton = deltaNewton_.write();
+  auto& RgProd = RgProd_.write();
+  auto& deltaReplacedMask = deltaReplacedMask_.write();
+  auto& theta = theta_.write();
+  auto& fixedVariables = fixedVariables_.write();
   for (Key key : unusedKeys) {
-    delta_.erase(key);
-    deltaNewton_.erase(key);
-    RgProd_.erase(key);
-    deltaReplacedMask_.erase(key);
+    delta.erase(key);
+    deltaNewton.erase(key);
+    RgProd.erase(key);
+    deltaReplacedMask.erase(key);
     Base::nodes_.unsafe_erase(key);
-    theta_.erase(key);
-    fixedVariables_.erase(key);
+    theta.erase(key);
+    fixedVariables.erase(key);
   }
 }
 
@@ -514,22 +572,27 @@ ISAM2Result ISAM2::update(const NonlinearFactorGraph& newFactors,
   addVariables(newTheta, result.details());
 
   // Update delta if we need it to check relinearization later
-  if (update.relinarizationNeeded(update_count_) && !deltaReplacedMask_.empty())
+  if (update.relinarizationNeeded(update_count_) &&
+      !deltaReplacedMask_.read().empty())
     updateDelta(updateParams.forceFullSolve);
 
   // 1. Add any new factors \Factors:=\Factors\cup\Factors'.
-  update.pushBackFactors(newFactors, &nonlinearFactors_, &linearFactors_,
-                         &variableIndex_, &result.newFactorsIndices,
-                         &result.keysWithRemovedFactors);
-  update.computeUnusedKeys(newFactors, variableIndex_,
+  if (!newFactors.empty() || !updateParams.removeFactorIndices.empty()) {
+    update.pushBackFactors(newFactors, &nonlinearFactors_.write(),
+                           &linearFactors_.write(), &variableIndex_.write(),
+                           &result.newFactorsIndices,
+                           &result.keysWithRemovedFactors);
+  }
+  update.computeUnusedKeys(newFactors, variableIndex_.read(),
                            result.keysWithRemovedFactors, &result.unusedKeys);
 
   // 2. Compute new error to check for relinearization
   if (params_.evaluateNonlinearError)
-    update.error(nonlinearFactors_, calculateEstimate(), &result.errorBefore);
+    update.error(nonlinearFactors_.read(), calculateEstimate(),
+                 &result.errorBefore);
 
   // 3. Mark linear update
-  update.gatherInvolvedKeys(newFactors, nonlinearFactors_,
+  update.gatherInvolvedKeys(newFactors, nonlinearFactors_.read(),
                             result.keysWithRemovedFactors, &result.markedKeys);
   update.updateKeys(result.markedKeys, &result);
 
@@ -537,24 +600,31 @@ ISAM2Result ISAM2::update(const NonlinearFactorGraph& newFactors,
   result.variablesRelinearized = 0;
   if (update.relinarizationNeeded(update_count_)) {
     // 4. Mark keys in \Delta above threshold \beta:
-    relinKeys = update.gatherRelinearizeKeys(roots_, delta_, fixedVariables_,
-                                             &result.markedKeys);
+    relinKeys = update.gatherRelinearizeKeys(
+        roots_, delta_.read(), fixedVariables_.read(), &result.markedKeys);
     update.recordRelinearizeDetail(relinKeys, result.details());
     if (!relinKeys.empty()) {
       // 5. Mark cliques that involve marked variables \Theta_{J} and ancestors.
       update.findFluid(roots_, relinKeys, &result.markedKeys, result.details());
       // 6. Update linearization point for marked variables:
       // \Theta_{J}:=\Theta_{J}+\Delta_{J}.
-      theta_.retractMasked(delta_, relinKeys);
+      theta_.write().retractMasked(delta_.read(), relinKeys);
     }
     result.variablesRelinearized = result.markedKeys.size();
   }
 
   // 7. Linearize new factors
-  update.linearizeNewFactors(newFactors, theta_, nonlinearFactors_.size(),
-                             result.newFactorsIndices, &linearFactors_);
-  update.augmentVariableIndex(newFactors, result.newFactorsIndices,
-                              &variableIndex_);
+  if (!newFactors.empty() ||
+      (updateParams.newAffectedKeys && !updateParams.newAffectedKeys->empty())) {
+    if (!newFactors.empty()) {
+      update.linearizeNewFactors(newFactors, theta_.read(),
+                                 nonlinearFactors_.read().size(),
+                                 result.newFactorsIndices,
+                                 &linearFactors_.write());
+    }
+    update.augmentVariableIndex(newFactors, result.newFactorsIndices,
+                                &variableIndex_.write());
+  }
 
   // 8. Check whether adaptive reorder should force a batch recalculation.
   // If fill-in has grown past the threshold, mark all keys so that
@@ -564,7 +634,7 @@ ISAM2Result ISAM2::update(const NonlinearFactorGraph& newFactors,
     const size_t currentNnz = treeNnz();
     if (static_cast<double>(currentNnz) / static_cast<double>(nnzAfterLastReorder_)
         > params_.adaptiveReorderThreshold) {
-      for (const auto& [key, _] : variableIndex_) {
+      for (const auto& [key, _] : variableIndex_.read()) {
         result.markedKeys.insert(key);
       }
       result.batchReorderTriggered = true;
@@ -588,7 +658,8 @@ ISAM2Result ISAM2::update(const NonlinearFactorGraph& newFactors,
   }
 
   if (params_.evaluateNonlinearError)
-    update.error(nonlinearFactors_, calculateEstimate(), &result.errorAfter);
+    update.error(nonlinearFactors_.read(), calculateEstimate(),
+                 &result.errorAfter);
   return result;
 }
 
@@ -597,6 +668,17 @@ void ISAM2::marginalizeLeaves(
     const FastList<Key>& leafKeysList,
     FactorIndices* marginalFactorsIndices,
     FactorIndices* deletedFactorsIndices) {
+  if (params_.persistentBayesTree) {
+    throw std::logic_error(
+        "ISAM2::marginalizeLeaves is not supported when "
+        "ISAM2Params::persistentBayesTree is enabled");
+  }
+  auto& variableIndex = variableIndex_.write();
+  auto& nonlinearFactors = nonlinearFactors_.write();
+  auto& linearFactors = linearFactors_.write();
+  const auto& theta = theta_.read();
+  auto& fixedVariables = fixedVariables_.write();
+
   // Convert to ordered set
   KeySet leafKeys(leafKeysList.begin(), leafKeysList.end());
 
@@ -620,7 +702,7 @@ void ISAM2::marginalizeLeaves(
       leafKeysRemoved.insert(cg->beginFrontals(), cg->endFrontals());
       for (Key frontal : cg->frontals()) {
         // Add to factors to remove
-        const auto& involved = variableIndex_[frontal];
+        const auto& involved = variableIndex[frontal];
         factorIndicesToRemove.insert(involved.begin(), involved.end());
 #if !defined(NDEBUG)
         // Check for non-leaf keys
@@ -721,19 +803,19 @@ void ISAM2::marginalizeLeaves(
         for (Key frontal : clique->conditional()->frontals()) {
           if (leafKeys.exists(frontal))
             factorsFromMarginalizedInClique_step1.insert(
-                variableIndex_[frontal].begin(), variableIndex_[frontal].end());
+                variableIndex[frontal].begin(), variableIndex[frontal].end());
         }
         // Remove any factors in subtrees that we're removing at this step
         for (const sharedClique& removedChild : childrenRemoved) {
           for (Key indexInClique : removedChild->conditional()->frontals()) {
-            for (Key factorInvolving : variableIndex_[indexInClique]) {
+            for (Key factorInvolving : variableIndex[indexInClique]) {
               factorsFromMarginalizedInClique_step1.erase(factorInvolving);
             }
           }
         }
         // Create factor graph from factor indices
         for (const auto index : factorsFromMarginalizedInClique_step1) {
-          graph.push_back(nonlinearFactors_[index]->linearize(theta_));
+          graph.push_back(nonlinearFactors[index]->linearize(theta));
         }
 
         // Reeliminate the linear graph to get the marginal and discard the
@@ -783,7 +865,7 @@ void ISAM2::marginalizeLeaves(
         // Add to factorIndicesToRemove any factors involved in frontals of
         // current clique
         for (Key frontal : cliqueFrontalsToEliminate) {
-          const auto& involved = variableIndex_[frontal];
+          const auto& involved = variableIndex[frontal];
           factorIndicesToRemove.insert(involved.begin(), involved.end());
         }
 
@@ -800,14 +882,14 @@ void ISAM2::marginalizeLeaves(
   // Remove the factors to remove that will be summarized in marginal factors
   NonlinearFactorGraph removedFactors;
   for (const auto index : factorIndicesToRemove) {
-    removedFactors.push_back(nonlinearFactors_[index]);
-    nonlinearFactors_.remove(index);
+    removedFactors.push_back(nonlinearFactors[index]);
+    nonlinearFactors.remove(index);
     if (params_.cacheLinearizedFactors) {
-      linearFactors_.remove(index);
+      linearFactors.remove(index);
     }
   }
-  variableIndex_.remove(factorIndicesToRemove.begin(),
-                        factorIndicesToRemove.end(), removedFactors);
+  variableIndex.remove(factorIndicesToRemove.begin(),
+                       factorIndicesToRemove.end(), removedFactors);
 
   // Gather factors to add - the new marginal factors
   GaussianFactorGraph factorsToAdd{};
@@ -818,23 +900,23 @@ void ISAM2::marginalizeLeaves(
         factorsToAdd.push_back(factor);
         nonlinearFactorsToAdd.emplace_shared<LinearContainerFactor>(factor);
         for (Key factorKey : *factor) {
-          fixedVariables_.insert(factorKey);
+          fixedVariables.insert(factorKey);
         }
       }
     }
   }
   // Add the nonlinear factors and keep track of the new factor indices
-  auto newFactorIndices = nonlinearFactors_.add_factors(nonlinearFactorsToAdd,
-                                                        params_.findUnusedFactorSlots);
+  auto newFactorIndices = nonlinearFactors.add_factors(nonlinearFactorsToAdd,
+                                                       params_.findUnusedFactorSlots);
   // Add cached linear factors.
   if (params_.cacheLinearizedFactors){
-    linearFactors_.resize(nonlinearFactors_.size());
+    linearFactors.resize(nonlinearFactors.size());
     for (std::size_t i = 0; i < nonlinearFactorsToAdd.size(); ++i){
-      linearFactors_[newFactorIndices[i]] = factorsToAdd[i];
+      linearFactors[newFactorIndices[i]] = factorsToAdd[i];
     }
   }
   // Augment the variable index
-  variableIndex_.augment(factorsToAdd, newFactorIndices);
+  variableIndex.augment(factorsToAdd, newFactorIndices);
 
   // Remove the marginalized variables
   removeVariables(KeySet(leafKeys.begin(), leafKeys.end()));
@@ -875,9 +957,12 @@ void ISAM2::updateDelta(bool forceFullSolve) const {
     const double effectiveWildfireThreshold =
         forceFullSolve ? 0.0 : gaussNewtonParams.wildfireThreshold;
     gttic(Wildfire_update);
-    DeltaImpl::UpdateGaussNewtonDelta(roots_, deltaReplacedMask_,
-                                      effectiveWildfireThreshold, &delta_);
-    deltaReplacedMask_.clear();
+    DeltaImpl::UpdateGaussNewtonDelta(roots_, deltaReplacedMask_.read(),
+                                      effectiveWildfireThreshold,
+                                      &delta_.write());
+    if (!deltaReplacedMask_.read().empty()) {
+      deltaReplacedMask_.write().clear();
+    }
     gttoc(Wildfire_update);
 
   } else if (std::holds_alternative<ISAM2DoglegParams>(params_.optimizationParams)) {
@@ -894,26 +979,32 @@ void ISAM2::updateDelta(bool forceFullSolve) const {
 
     // Compute Newton's method step
     gttic(Wildfire_update);
-    DeltaImpl::UpdateGaussNewtonDelta(
-        roots_, deltaReplacedMask_, effectiveWildfireThreshold, &deltaNewton_);
+    auto& deltaNewton = deltaNewton_.write();
+    DeltaImpl::UpdateGaussNewtonDelta(roots_, deltaReplacedMask_.read(),
+                                      effectiveWildfireThreshold, &deltaNewton);
     gttoc(Wildfire_update);
 
     // Compute steepest descent step
     const VectorValues gradAtZero = this->gradientAtZero();  // Compute gradient
-    DeltaImpl::UpdateRgProd(roots_, deltaReplacedMask_, gradAtZero,
-                            &RgProd_);  // Update RgProd
+    auto& RgProd = RgProd_.write();
+    DeltaImpl::UpdateRgProd(roots_, deltaReplacedMask_.read(), gradAtZero,
+                            &RgProd);  // Update RgProd
     const VectorValues dx_u =
-        VectorValues::Zero(deltaNewton_)
-            .update(DeltaImpl::ComputeGradientSearch(gradAtZero, RgProd_));
+        VectorValues::Zero(deltaNewton)
+            .update(DeltaImpl::ComputeGradientSearch(gradAtZero, RgProd));
     // Clear replaced keys mask because now we've updated deltaNewton_ and
     // RgProd_
-    deltaReplacedMask_.clear();
+    if (!deltaReplacedMask_.read().empty()) {
+      deltaReplacedMask_.write().clear();
+    }
 
     // Compute dogleg point
+    const auto& nonlinearFactors = nonlinearFactors_.read();
+    const auto& theta = theta_.read();
     DoglegOptimizerImpl::IterationResult doglegResult(
         DoglegOptimizerImpl::Iterate(
-            *doglegDelta_, doglegParams.adaptationMode, dx_u, deltaNewton_,
-            *this, nonlinearFactors_, theta_, nonlinearFactors_.error(theta_),
+            *doglegDelta_, doglegParams.adaptationMode, dx_u, deltaNewton,
+            *this, nonlinearFactors, theta, nonlinearFactors.error(theta),
             doglegParams.verbose));
     gttoc(Dogleg_Iterate);
 
@@ -921,7 +1012,7 @@ void ISAM2::updateDelta(bool forceFullSolve) const {
     // Update Delta and linear step
     doglegDelta_ = doglegResult.delta;
     // Copy the VectorValues containing with the linear solution
-    delta_ = doglegResult.dx_d;
+    delta_.write() = doglegResult.dx_d;
     gttoc(Copy_dx_d);
   } else if (std::holds_alternative<ISAM2DoglegLineSearchParams>(
                  params_.optimizationParams)) {
@@ -935,26 +1026,32 @@ void ISAM2::updateDelta(bool forceFullSolve) const {
 
     // Compute Newton's method step
     gttic(Wildfire_update);
-    DeltaImpl::UpdateGaussNewtonDelta(
-        roots_, deltaReplacedMask_, effectiveWildfireThreshold, &deltaNewton_);
+    auto& deltaNewton = deltaNewton_.write();
+    DeltaImpl::UpdateGaussNewtonDelta(roots_, deltaReplacedMask_.read(),
+                                      effectiveWildfireThreshold, &deltaNewton);
     gttoc(Wildfire_update);
 
     // Compute steepest descent step
     const VectorValues gradAtZero = this->gradientAtZero();
-    DeltaImpl::UpdateRgProd(roots_, deltaReplacedMask_, gradAtZero, &RgProd_);
+    auto& RgProd = RgProd_.write();
+    DeltaImpl::UpdateRgProd(roots_, deltaReplacedMask_.read(), gradAtZero,
+                            &RgProd);
     const VectorValues dx_u =
-        VectorValues::Zero(deltaNewton_)
-            .update(DeltaImpl::ComputeGradientSearch(gradAtZero, RgProd_));
-    deltaReplacedMask_.clear();
+        VectorValues::Zero(deltaNewton)
+            .update(DeltaImpl::ComputeGradientSearch(gradAtZero, RgProd));
+    if (!deltaReplacedMask_.read().empty()) {
+      deltaReplacedMask_.write().clear();
+    }
 
     // Do the DogLeg Line Search
     DoglegOptimizerImpl::IterationResult doglegResult(
         DoglegLineSearchImpl::Iterate(isamDllsParams.dllsParams, dx_u,
-                                      deltaNewton_, *this, nonlinearFactors_,
-                                      theta_));
+                                      deltaNewton, *this,
+                                      nonlinearFactors_.read(),
+                                      theta_.read()));
 
     // Update Delta and linear step
-    delta_ = doglegResult.dx_d;
+    delta_.write() = doglegResult.dx_d;
     gttoc(DoglegLineSearch_Iterate);
   } else {
     throw std::runtime_error("iSAM2: unknown ISAM2Params type");
@@ -966,7 +1063,7 @@ Values ISAM2::calculateEstimate() const {
   gttic(ISAM2_calculateEstimate);
   const VectorValues& delta(getDelta());
   gttic(Expmap);
-  return theta_.retract(delta);
+  return theta_.read().retract(delta);
   gttoc(Expmap);
 }
 
@@ -974,29 +1071,39 @@ Values ISAM2::calculateEstimate() const {
 /* ************************************************************************* */
 const Value& ISAM2::calculateEstimate(Key key) const {
   const Vector& delta = getDelta()[key];
-  return *theta_.at(key).retract_(delta);
+  return *theta_.read().at(key).retract_(delta);
 }
 #endif
 
 /* ************************************************************************* */
 Values ISAM2::calculateEstimate(const KeyVector& keys) const {
-  return theta_.retract(getDelta(), keys);
+  return theta_.read().retract(getDelta(), keys);
 }
 
 /* ************************************************************************* */
 Values ISAM2::calculateBestEstimate() const {
   updateDelta(true);  // Force full solve when updating delta_
-  return theta_.retract(delta_);
+  return theta_.read().retract(delta_.read());
 }
 
 /* ************************************************************************* */
 Matrix ISAM2::marginalInformation(Key key) const {
+  if (params_.persistentBayesTree) {
+    throw std::logic_error(
+        "ISAM2::marginalInformation is not supported when "
+        "ISAM2Params::persistentBayesTree is enabled");
+  }
   return internal::marginalInformation(*this, key,
                                        params_.getEliminationFunction());
 }
 
 /* ************************************************************************* */
 Matrix ISAM2::marginalCovariance(Key key) const {
+  if (params_.persistentBayesTree) {
+    throw std::logic_error(
+        "ISAM2::marginalCovariance is not supported when "
+        "ISAM2Params::persistentBayesTree is enabled");
+  }
   return internal::jointMarginalCovariance(*this, KeyVector{key},
                                            params_.getEliminationFunction())
       .fullMatrix();
@@ -1005,6 +1112,11 @@ Matrix ISAM2::marginalCovariance(Key key) const {
 /* ************************************************************************* */
 JointMarginal ISAM2::jointMarginalCovariance(
     const KeyVector& queryKeys) const {
+  if (params_.persistentBayesTree) {
+    throw std::logic_error(
+        "ISAM2::jointMarginalCovariance is not supported when "
+        "ISAM2Params::persistentBayesTree is enabled");
+  }
   return internal::jointMarginalCovariance(*this, queryKeys,
                                            params_.getEliminationFunction());
 }
@@ -1012,14 +1124,19 @@ JointMarginal ISAM2::jointMarginalCovariance(
 /* ************************************************************************* */
 JointMarginal ISAM2::jointMarginalInformation(
     const KeyVector& queryKeys) const {
+  if (params_.persistentBayesTree) {
+    throw std::logic_error(
+        "ISAM2::jointMarginalInformation is not supported when "
+        "ISAM2Params::persistentBayesTree is enabled");
+  }
   return internal::jointMarginalInformation(*this, queryKeys,
                                             params_.getEliminationFunction());
 }
 
 /* ************************************************************************* */
 const VectorValues& ISAM2::getDelta() const {
-  if (!deltaReplacedMask_.empty()) updateDelta();
-  return delta_;
+  if (!deltaReplacedMask_.read().empty()) updateDelta();
+  return delta_.read();
 }
 
 /* ************************************************************************* */
@@ -1084,13 +1201,14 @@ std::pair<KeySet, bool> ISAM2::predictUpdateInfo(
   ISAM2Result result;
   UpdateImpl update(params_, updateParams);
 
-  if (update.relinarizationNeeded(update_count_) && !deltaReplacedMask_.empty())
+  if (update.relinarizationNeeded(update_count_) &&
+      !deltaReplacedMask_.read().empty())
     updateDelta(updateParams.forceFullSolve);
 
   // Gather the Keys involved from update params
-  update.computeUnusedKeys(newFactors, variableIndex_,
+  update.computeUnusedKeys(newFactors, variableIndex_.read(),
                            result.keysWithRemovedFactors, &result.unusedKeys);
-  update.gatherInvolvedKeys(newFactors, nonlinearFactors_,
+  update.gatherInvolvedKeys(newFactors, nonlinearFactors_.read(),
                             result.keysWithRemovedFactors, &result.markedKeys);
   update.updateKeys(result.markedKeys, &result);
 
@@ -1098,19 +1216,21 @@ std::pair<KeySet, bool> ISAM2::predictUpdateInfo(
   // Note: increment by one as we are performing a one step look ahead
   KeySet relinKeys;
   if (update.relinarizationNeeded(update_count_ + 1)) {
-    relinKeys = update.gatherRelinearizeKeys(roots_, delta_, fixedVariables_,
-                                             &result.markedKeys);
+    relinKeys = update.gatherRelinearizeKeys(
+        roots_, delta_.read(), fixedVariables_.read(), &result.markedKeys);
     if (!relinKeys.empty())
       update.findFluid(roots_, relinKeys, &result.markedKeys, result.details());
   }
   // Get the top of the bayes tree affected by all the involved keys
-  KeySet affectedKeys = collectAffectedKeys(
-      KeyVector(result.markedKeys.begin(), result.markedKeys.end()));
+  const KeyVector markedVec(result.markedKeys.begin(), result.markedKeys.end());
+  KeySet affectedKeys = params_.persistentBayesTree
+                            ? collectAffectedKeysPersistent(markedVec)
+                            : collectAffectedKeys(markedVec);
   // Add the new keys to get the entire set of keys affected by the update
   KeySet newKeys = newFactors.keys();
   affectedKeys.insert(newKeys.begin(), newKeys.end());
   // Return the affected keys and whether or not this will be a batch update
-  return {affectedKeys, affectedKeys.size() >= theta_.size() * 0.65};
+  return {affectedKeys, affectedKeys.size() >= theta_.read().size() * 0.65};
 }
 
 }  // namespace gtsam

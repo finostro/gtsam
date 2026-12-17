@@ -169,14 +169,17 @@ class BayesTreeOrphanWrapper<HybridBayesTreeClique> : public HybridConditional {
   typedef HybridConditional Base;
 
   std::shared_ptr<CliqueType> clique;
+  bool shared;
 
   /**
    * @brief Construct a new Bayes Tree Orphan Wrapper object.
    *
    * @param clique Bayes tree clique.
+   * @param shared If true, reattachment must not mutate clique->parent_.
    */
-  BayesTreeOrphanWrapper(const std::shared_ptr<CliqueType>& clique)
-      : clique(clique) {
+  BayesTreeOrphanWrapper(const std::shared_ptr<CliqueType>& clique,
+                         bool shared = false)
+      : clique(clique), shared(shared) {
     // Store parent keys in our base type factor so that eliminating those
     // parent keys will pull this subtree into the elimination.
     this->keys_.assign(clique->conditional()->beginParents(),

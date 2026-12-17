@@ -305,6 +305,12 @@ struct GTSAM_EXPORT ISAM2Params {
    * doubles relative to the last fresh ordering). */
   double adaptiveReorderThreshold;
 
+  /** When enabled, Bayes tree cliques are treated as immutable after
+   * elimination and updates use non-mutating path-copying removeTop.
+   * This allows ISAM2::fork() to share untouched subtrees zero-copy across
+   * multiple ISAM2 instances and threads concurrently. Default: false. */
+  bool persistentBayesTree;
+
   /**
    * Specify parameters as constructor arguments
    * See the documentation of member variables above.
@@ -330,7 +336,8 @@ struct GTSAM_EXPORT ISAM2Params {
         enablePartialRelinearizationCheck(false),
         findUnusedFactorSlots(false),
         enableAdaptiveReorder(false),
-        adaptiveReorderThreshold(2.0) {}
+        adaptiveReorderThreshold(2.0),
+        persistentBayesTree(false) {}
 
   /// print iSAM2 parameters
   void print(const std::string& str = "") const {
@@ -378,6 +385,8 @@ struct GTSAM_EXPORT ISAM2Params {
     if (enableAdaptiveReorder)
       cout << "adaptiveReorderThreshold:          " << adaptiveReorderThreshold
            << "\n";
+    cout << "persistentBayesTree:               " << persistentBayesTree
+         << "\n";
     cout.flush();
   }
 

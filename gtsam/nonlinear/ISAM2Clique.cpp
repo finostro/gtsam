@@ -20,6 +20,7 @@
 #include <gtsam/linear/linearAlgorithms-inst.h>
 #include <gtsam/nonlinear/ISAM2Clique.h>
 
+#include <limits>
 #include <stack>
 #include <utility>
 #include <cassert>
@@ -43,6 +44,16 @@ void ISAM2Clique::setEliminationResult(
   gradientContribution_ << -conditional_->R().transpose() *
                                conditional_->d(),
       -conditional_->S().transpose() * conditional_->d();
+
+  if (!conditional_->get_model() || !conditional_->get_model()->isConstrained()) {
+    double logDet = conditional_->logDeterminant();
+    for (const auto& child : children) {
+      if (child) logDet += child->subtreeLogDetR();
+    }
+    subtreeLogDetR_ = logDet;
+  } else {
+    subtreeLogDetR_ = std::numeric_limits<double>::quiet_NaN();
+  }
 }
 
 /* ************************************************************************* */

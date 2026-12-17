@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <gtsam/base/CowPtr.h>
 #include <gtsam/linear/GaussianBayesTree.h>
 #include <gtsam/nonlinear/ISAM2Clique.h>
 #include <gtsam/nonlinear/ISAM2Params.h>
@@ -28,6 +29,8 @@
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 
 #include <vector>
+
+#define GTSAM_HAS_PERSISTENT_BAYESTREE 1
 
 namespace gtsam {
 
@@ -44,12 +47,17 @@ namespace gtsam {
  */
 class GTSAM_EXPORT ISAM2 : public BayesTree<ISAM2Clique> {
  protected:
+  struct SharedTag {};
+
+  /** Copy constructor that shares immutable BayesTree subtrees and COW state */
+  ISAM2(const ISAM2& other, SharedTag);
+
   /** The current linearization point */
-  Values theta_;
+  CowPtr<Values> theta_;
 
   /** VariableIndex lets us look up factors by involved variable and keeps track
    * of dimensions */
-  VariableIndex variableIndex_;
+  CowPtr<VariableIndex> variableIndex_;
 
   /** The linear delta from the last linear solution, an update to the estimate
    * in theta
@@ -58,12 +66,12 @@ class GTSAM_EXPORT ISAM2 : public BayesTree<ISAM2Clique> {
    * until either requested with getDelta() or calculateEstimate(), or needed
    * during update() to evaluate whether to relinearize variables.
    */
-  mutable VectorValues delta_;
+  mutable CowPtr<VectorValues> delta_;
 
-  mutable VectorValues deltaNewton_;  // Only used when using Dogleg - stores
-                                      // the Gauss-Newton update
-  mutable VectorValues RgProd_;  // Only used when using Dogleg - stores R*g and
-                                 // is updated incrementally
+  mutable CowPtr<VectorValues> deltaNewton_;  // Only used when using Dogleg - stores
+                                              // the Gauss-Newton update
+  mutable CowPtr<VectorValues> RgProd_;  // Only used when using Dogleg - stores R*g and
+                                         // is updated incrementally
 
   /** A cumulative mask for the variables that were replaced and have not yet
    * been updated in the linear solution delta_, this is only used internally,
@@ -73,15 +81,15 @@ class GTSAM_EXPORT ISAM2 : public BayesTree<ISAM2Clique> {
    * This is \c mutable because it is used internally to not update delta_
    * until it is needed.
    */
-  mutable KeySet deltaReplacedMask_;  // TODO(dellaert): Make sure accessed in
-                                      // the right way
+  mutable CowPtr<KeySet> deltaReplacedMask_;  // TODO(dellaert): Make sure accessed in
+                                              // the right way
 
   /** All original nonlinear factors are stored here to use during
    * relinearization */
-  NonlinearFactorGraph nonlinearFactors_;
+  CowPtr<NonlinearFactorGraph> nonlinearFactors_;
 
   /** The current linear factors, which are only updated as needed */
-  mutable GaussianFactorGraph linearFactors_;
+  mutable CowPtr<GaussianFactorGraph> linearFactors_;
 
   /** The current parameters */
   ISAM2Params params_;
@@ -91,7 +99,7 @@ class GTSAM_EXPORT ISAM2 : public BayesTree<ISAM2Clique> {
 
   /** Set of variables that are involved with linear factors from marginalized
    * variables and thus cannot have their linearization points changed. */
-  KeySet fixedVariables_;
+  CowPtr<KeySet> fixedVariables_;
 
   int update_count_;  ///< Counter incremented every update(), used to determine
                       ///< periodic relinearization
@@ -118,6 +126,21 @@ class GTSAM_EXPORT ISAM2 : public BayesTree<ISAM2Clique> {
 
   /** Compare equality */
   virtual bool equals(const ISAM2& other, double tol = 1e-9) const;
+
+  /**
+   * Create a lightweight copy of this ISAM2 instance.
+   * When params_.persistentBayesTree is true, this shares all Bayes tree
+   * clique subtrees zero-copy and shares flat state copy-on-write, making it
+   * safe to call concurrently from multiple threads on a frozen snapshot.
+   * When persistentBayesTree is false, falls back to a standard copy.
+   */
+  std::shared_ptr<ISAM2> fork() const;
+
+  /**
+   * Compute log det(H) = 2 * sum over cliques of log det(R_clique) in O(roots)
+   * using cached per-clique subtreeLogDetR_.
+   */
+  double logDeterminant() const;
 
   /**
    * Add new factors, updating the solution and relinearizing as needed.
@@ -223,10 +246,10 @@ class GTSAM_EXPORT ISAM2 : public BayesTree<ISAM2Clique> {
   std::pair<FactorIndices, FactorIndices> marginalizeLeavesWithIndices(const FastList<Key>& leafKeys);
 
   /// Access the current linearization point
-  const Values& getLinearizationPoint() const { return theta_; }
+  const Values& getLinearizationPoint() const { return theta_.read(); }
 
   /// Check whether variable with given key exists in linearization point
-  bool valueExists(Key key) const { return theta_.exists(key); }
+  bool valueExists(Key key) const { return theta_.read().exists(key); }
 
   /** Compute an estimate from the incomplete linear delta computed during the
    * last update. This delta is incomplete because it was not updated below
@@ -244,7 +267,7 @@ class GTSAM_EXPORT ISAM2 : public BayesTree<ISAM2Clique> {
   template <class VALUE>
   VALUE calculateEstimate(Key key) const {
     const Vector& delta = getDelta()[key];
-    return traits<VALUE>::Retract(theta_.at<VALUE>(key), delta);
+    return traits<VALUE>::Retract(theta_.read().at<VALUE>(key), delta);
   }
 
 #ifdef GTSAM_ALLOW_DEPRECATED_SINCE_V43
@@ -302,14 +325,14 @@ class GTSAM_EXPORT ISAM2 : public BayesTree<ISAM2Clique> {
 
   /** Access the set of nonlinear factors */
   const NonlinearFactorGraph& getFactorsUnsafe() const {
-    return nonlinearFactors_;
+    return nonlinearFactors_.read();
   }
 
   /** Access the nonlinear variable index */
-  const VariableIndex& getVariableIndex() const { return variableIndex_; }
+  const VariableIndex& getVariableIndex() const { return variableIndex_.read(); }
 
   /** Access the nonlinear variable index */
-  const KeySet& getFixedVariables() const { return fixedVariables_; }
+  const KeySet& getFixedVariables() const { return fixedVariables_.read(); }
 
   const ISAM2Params& params() const { return params_; }
 
@@ -406,16 +429,16 @@ class GTSAM_EXPORT ISAM2 : public BayesTree<ISAM2Clique> {
   template<class ARCHIVE>
   void serialize(ARCHIVE & ar, const unsigned int /*version*/) {
       ar & BOOST_SERIALIZATION_BASE_OBJECT_NVP(Base);
-      ar & BOOST_SERIALIZATION_NVP(theta_);
-      ar & BOOST_SERIALIZATION_NVP(variableIndex_);
-      ar & BOOST_SERIALIZATION_NVP(delta_);
-      ar & BOOST_SERIALIZATION_NVP(deltaNewton_);
-      ar & BOOST_SERIALIZATION_NVP(RgProd_);
-      ar & BOOST_SERIALIZATION_NVP(deltaReplacedMask_);
-      ar & BOOST_SERIALIZATION_NVP(nonlinearFactors_);
-      ar & BOOST_SERIALIZATION_NVP(linearFactors_);
+      ar & boost::serialization::make_nvp("theta_", theta_.write());
+      ar & boost::serialization::make_nvp("variableIndex_", variableIndex_.write());
+      ar & boost::serialization::make_nvp("delta_", delta_.write());
+      ar & boost::serialization::make_nvp("deltaNewton_", deltaNewton_.write());
+      ar & boost::serialization::make_nvp("RgProd_", RgProd_.write());
+      ar & boost::serialization::make_nvp("deltaReplacedMask_", deltaReplacedMask_.write());
+      ar & boost::serialization::make_nvp("nonlinearFactors_", nonlinearFactors_.write());
+      ar & boost::serialization::make_nvp("linearFactors_", linearFactors_.write());
       ar & BOOST_SERIALIZATION_NVP(doglegDelta_);
-      ar & BOOST_SERIALIZATION_NVP(fixedVariables_);
+      ar & boost::serialization::make_nvp("fixedVariables_", fixedVariables_.write());
       ar & BOOST_SERIALIZATION_NVP(update_count_);
   }
 #endif

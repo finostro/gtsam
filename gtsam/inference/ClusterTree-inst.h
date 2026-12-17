@@ -358,7 +358,9 @@ struct EliminationData {
         auto asSubtree = dynamic_cast<const BayesTreeOrphanWrapper<BTNode>*>(factor.get());
         if (asSubtree) {
           myData.bayesTreeNode->children.push_back(asSubtree->clique);
-          asSubtree->clique->parent_ = myData.bayesTreeNode;
+          if (!asSubtree->shared) {
+            asSubtree->clique->parent_ = myData.bayesTreeNode;
+          }
         }
       }
 

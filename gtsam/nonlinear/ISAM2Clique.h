@@ -45,6 +45,7 @@ class GTSAM_EXPORT ISAM2Clique
 
   Base::FactorType::shared_ptr cachedFactor_;
   Vector gradientContribution_;
+  double subtreeLogDetR_ = 0.0;
 #ifdef USE_BROKEN_FAST_BACKSUBSTITUTE
   mutable FastMap<Key, VectorValues::iterator> solnPointers_;
 #endif
@@ -57,7 +58,8 @@ class GTSAM_EXPORT ISAM2Clique
   ISAM2Clique(const ISAM2Clique& other)
       : Base(other),
         cachedFactor_(other.cachedFactor_),
-        gradientContribution_(other.gradientContribution_) {}
+        gradientContribution_(other.gradientContribution_),
+        subtreeLogDetR_(other.subtreeLogDetR_) {}
 
   /// Assignment operator, does *not* copy solution pointers as these are
   /// invalid in different trees.
@@ -65,6 +67,7 @@ class GTSAM_EXPORT ISAM2Clique
     Base::operator=(other);
     cachedFactor_ = other.cachedFactor_;
     gradientContribution_ = other.gradientContribution_;
+    subtreeLogDetR_ = other.subtreeLogDetR_;
     return *this;
   }
 
@@ -77,6 +80,9 @@ class GTSAM_EXPORT ISAM2Clique
 
   /// Access the gradient contribution
   const Vector& gradientContribution() const { return gradientContribution_; }
+
+  /// Access the cached sum of log det(R) over this clique and its subtree
+  double subtreeLogDetR() const { return subtreeLogDetR_; }
 
   /// Recursively add gradient at zero to g
   void addGradientAtZero(VectorValues* g) const;

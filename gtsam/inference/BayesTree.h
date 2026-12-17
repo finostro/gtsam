@@ -37,6 +37,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_set>
 
 namespace gtsam {
 
@@ -254,6 +255,14 @@ namespace gtsam {
     void removeTop(const KeyVector& keys, BayesNetType* bn, Cliques* orphans);
 
     /**
+     * Non-mutating variant of removeTop for persistent/shared BayesTrees.
+     * Does not read or write clique->parent_, clique->children, or cached shortcuts
+     * on any clique, allowing untouched orphan subtrees to be safely shared across
+     * multiple BayesTrees concurrently.
+     */
+    void removeTopPersistent(const KeyVector& keys, BayesNetType* bn, Cliques* orphans);
+
+    /**
      * Remove the requested subtree. */
     Cliques removeSubtree(const sharedClique& subtree);
 
@@ -278,7 +287,30 @@ namespace gtsam {
      */
     gtsam::KeySet collectAffectedKeys(const gtsam::KeyVector& keys) const;
 
+    /**
+     * Parent-pointer-free variant of collectAffectedKeys for persistent/shared BayesTrees.
+     */
+    gtsam::KeySet collectAffectedKeysPersistent(const gtsam::KeyVector& keys) const;
+
    protected:
+
+    /** Shallow-copy roots and nodes index to share immutable clique subtrees */
+    void copyStructureShared(const This& other) {
+      roots_ = other.roots_;
+      nodes_ = other.nodes_;
+    }
+
+    /** Recursive post-order helper for removeTopPersistent */
+    bool removeTopPersistentSubtree(
+        const sharedClique& clique,
+        const std::unordered_set<const Clique*>& marked,
+        BayesNetType* bn, Cliques* orphans);
+
+    /** Recursive post-order helper for collectAffectedKeysPersistent */
+    bool collectAffectedKeysPersistentSubtree(
+        const sharedClique& clique,
+        const std::unordered_set<const Clique*>& marked,
+        gtsam::KeySet* traversedKeys) const;
 
     /** private helper method for saving the Tree to a text file in GraphViz format */
     void dot(std::ostream &s, sharedClique clique, const KeyFormatter& keyFormatter,
@@ -408,6 +440,7 @@ namespace gtsam {
     typedef typename CLIQUE::ConditionalType Base;
 
     std::shared_ptr<CliqueType> clique;
+    bool shared;
 
     /**
      * @brief Construct a new Bayes Tree Orphan Wrapper object
@@ -418,9 +451,12 @@ namespace gtsam {
      *
      * @param clique Orphan clique to add for further consideration in
      * elimination.
+     * @param shared If true, clique is shared/immutable so reattachment must
+     * not mutate clique->parent_.
      */
-    BayesTreeOrphanWrapper(const std::shared_ptr<CliqueType>& clique)
-        : clique(clique) {
+    BayesTreeOrphanWrapper(const std::shared_ptr<CliqueType>& clique,
+                           bool shared = false)
+        : clique(clique), shared(shared) {
       this->keys_.assign(clique->conditional()->beginParents(),
                          clique->conditional()->endParents());
     }
